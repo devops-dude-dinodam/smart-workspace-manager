@@ -25,10 +25,17 @@ function logMsg(msg) {
 // Owns the pool of real GNOME workspaces used purely as invisible storage bins
 // for virtual workspace slots that aren't currently visible on any monitor.
 // Sized to live window count, not cumulative virtual slots ever created.
+//
+// `_all` tracks every real workspace this pool has ever created, whether it is
+// currently free or checked out to a slot (slot.realWorkspace). destroyAll()
+// must be able to remove checked-out bins too - by the time it's called, the
+// caller (SmartWorkspaceManager.destroy) has already emptied every slot, so
+// every bin in `_all` is safe to remove regardless of which list it's in.
 class ParkingPool {
     constructor(workspaceManager) {
         this._wm = workspaceManager;
         this._free = [];
+        this._all = new Set();
         this._shrinkTimeoutId = null;
     }
 
@@ -37,6 +44,7 @@ class ParkingPool {
         if (!ws) {
             const timestamp = global.get_current_time();
             ws = this._wm.append_new_workspace(false, timestamp);
+            this._all.add(ws);
         }
         return ws;
     }
@@ -62,8 +70,10 @@ class ParkingPool {
         while (this._free.length > PARKING_SLACK) {
             const ws = this._free.shift();
             try {
-                if (ws && ws.list_windows().length === 0)
+                if (ws && ws.list_windows().length === 0) {
                     this._wm.remove_workspace(ws, global.get_current_time());
+                    this._all.delete(ws);
+                }
             } catch (e) {
                 logMsg(`Error shrinking parking pool: ${e}`);
             }
@@ -75,7 +85,7 @@ class ParkingPool {
             GLib.source_remove(this._shrinkTimeoutId);
             this._shrinkTimeoutId = null;
         }
-        for (const ws of this._free) {
+        for (const ws of this._all) {
             try {
                 if (this._wm.get_n_workspaces() > 1)
                     this._wm.remove_workspace(ws, global.get_current_time());
@@ -84,6 +94,7 @@ class ParkingPool {
             }
         }
         this._free = [];
+        this._all.clear();
     }
 }
 
@@ -185,6 +196,7 @@ class SmartWorkspaceManager extends GObject.Object {
 
         for (const monitorIndex of this._monitors.keys())
             this._createIndicator(monitorIndex);
+        this._snapshotMonitorGeometry();
 
         this._monitorsChangedId = Main.layoutManager.connect('monitors-changed', () => this._onMonitorsChanged());
         this._windowCreatedId = global.display.connect('window-created', (display, win) => this._onWindowCreated(win));
@@ -340,14 +352,28 @@ class SmartWorkspaceManager extends GObject.Object {
         state.slots = state.slots.filter(slot => slot.id === state.currentSlotId || slot.windows.size > 0);
     }
 
+    // 'shown' is the idiomatic way to wait until a new window's placement has
+    // settled before tagging it, but isn't guaranteed available on every Meta
+    // version - fall back to tracking on the next idle so windows are never
+    // silently left untracked if that connect() throws.
     _onWindowCreated(win) {
-        const shownId = win.connect('shown', () => {
-            win.disconnect(shownId);
-            const ids = this._windowSignalIds.get(win);
-            if (ids)
-                ids.shownId = null;
-            this._trackNewWindow(win);
-        });
+        let shownId = null;
+        try {
+            shownId = win.connect('shown', () => {
+                win.disconnect(shownId);
+                const ids = this._windowSignalIds.get(win);
+                if (ids)
+                    ids.shownId = null;
+                this._trackNewWindow(win);
+            });
+        } catch (e) {
+            logMsg(`'shown' signal unavailable (${e}), tracking window on next idle instead`);
+            GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                if (win && !win.is_destroyed?.())
+                    this._trackNewWindow(win);
+                return GLib.SOURCE_REMOVE;
+            });
+        }
         const unmanagedId = win.connect('unmanaged', () => this._untrackWindow(win));
         this._windowSignalIds.set(win, {shownId, unmanagedId});
     }
@@ -401,50 +427,105 @@ class SmartWorkspaceManager extends GObject.Object {
         this._windowSignalIds.delete(win);
     }
 
-    // Monitor re-indexing on hot-plug is best-effort: removed monitors are assumed
-    // to be the highest-indexed ones and their slots are merged onto monitor 0.
-    // Two identical displays swapped port-to-port can be misidentified; windows are
-    // never lost, only possibly regrouped under the wrong monitor.
+    _snapshotMonitorGeometry() {
+        this._monitorGeometry = new Map();
+        const monitors = Main.layoutManager.monitors;
+        for (let i = 0; i < monitors.length; i++) {
+            const m = monitors[i];
+            this._monitorGeometry.set(i, {x: m.x, y: m.y, width: m.width, height: m.height});
+        }
+    }
+
+    // Monitor re-indexing on hot-plug is handled by matching old monitors to new
+    // ones by exact geometry (position+size), so a surviving monitor keeps its
+    // slots even if GNOME renumbers it (e.g. unplugging a middle monitor shifts
+    // higher-indexed ones down). Monitors with no geometry match are treated as
+    // removed and merged onto their geometrically nearest survivor. This is still
+    // best-effort - two identical displays swapped port-to-port can be
+    // misidentified - but windows are never lost, only possibly regrouped.
     _onMonitorsChanged() {
-        const newCount = Main.layoutManager.monitors.length;
-        const oldIndices = [...this._monitors.keys()];
-        const removed = oldIndices.filter(i => i >= newCount);
-        const survivorIndex = newCount > 0 ? 0 : -1;
+        const newMonitors = Main.layoutManager.monitors;
+        const oldGeometry = this._monitorGeometry;
+        const oldStates = this._monitors;
 
-        for (const idx of removed) {
-            const state = this._monitors.get(idx);
-            if (state && survivorIndex >= 0 && survivorIndex !== idx) {
-                const survivorState = this._monitors.get(survivorIndex);
-                for (const slot of state.slots) {
-                    for (const win of slot.windows)
-                        this._windowOwner.set(win.get_stable_sequence(), {monitorIndex: survivorIndex, slotId: slot.id});
-                    survivorState.slots.push(slot);
+        const geometryMatch = (g, m) => g.x === m.x && g.y === m.y && g.width === m.width && g.height === m.height;
+        const matchedOldIndices = new Set();
+        const newStates = new Map();
 
-                    if (slot.id === state.currentSlotId) {
-                        for (const win of slot.windows) {
-                            try {
-                                if (win.get_workspace() !== this._canvasWorkspace)
-                                    win.change_workspace(this._canvasWorkspace);
-                                win.move_to_monitor(survivorIndex);
-                            } catch (e) {
-                                logMsg(`Error migrating window from removed monitor: ${e}`);
-                            }
+        for (let newIndex = 0; newIndex < newMonitors.length; newIndex++) {
+            const m = newMonitors[newIndex];
+            let matchedOldIndex = -1;
+            for (const [oldIndex, g] of oldGeometry) {
+                if (matchedOldIndices.has(oldIndex))
+                    continue;
+                if (geometryMatch(g, m)) {
+                    matchedOldIndex = oldIndex;
+                    break;
+                }
+            }
+            if (matchedOldIndex >= 0 && oldStates.has(matchedOldIndex)) {
+                newStates.set(newIndex, oldStates.get(matchedOldIndex));
+                matchedOldIndices.add(matchedOldIndex);
+            }
+        }
+
+        const removedOldIndices = [...oldStates.keys()].filter(i => !matchedOldIndices.has(i));
+        const centerOf = g => ({x: g.x + g.width / 2, y: g.y + g.height / 2});
+        const nearestNewIndex = oldIndex => {
+            if (newMonitors.length === 0)
+                return -1;
+            const g = oldGeometry.get(oldIndex);
+            const c = g ? centerOf(g) : {x: 0, y: 0};
+            let best = 0;
+            let bestDist = Infinity;
+            for (let i = 0; i < newMonitors.length; i++) {
+                const nc = centerOf(newMonitors[i]);
+                const dist = (nc.x - c.x) ** 2 + (nc.y - c.y) ** 2;
+                if (dist < bestDist) {
+                    bestDist = dist;
+                    best = i;
+                }
+            }
+            return best;
+        };
+
+        for (const oldIndex of removedOldIndices) {
+            const state = oldStates.get(oldIndex);
+            const survivorIndex = nearestNewIndex(oldIndex);
+            const survivorState = survivorIndex >= 0 ? newStates.get(survivorIndex) : null;
+            if (!state || !survivorState)
+                continue;
+
+            for (const slot of state.slots) {
+                for (const win of slot.windows)
+                    this._windowOwner.set(win.get_stable_sequence(), {monitorIndex: survivorIndex, slotId: slot.id});
+                survivorState.slots.push(slot);
+
+                if (slot.id === state.currentSlotId) {
+                    for (const win of slot.windows) {
+                        try {
+                            if (win.get_workspace() !== this._canvasWorkspace)
+                                win.change_workspace(this._canvasWorkspace);
+                            win.move_to_monitor(survivorIndex);
+                        } catch (e) {
+                            logMsg(`Error migrating window from removed monitor: ${e}`);
                         }
                     }
                 }
             }
-            this._destroyIndicator(idx);
-            this._monitors.delete(idx);
         }
 
-        for (let i = 0; i < newCount; i++) {
-            if (!this._monitors.has(i)) {
+        for (const monitorIndex of [...this._indicators.keys()])
+            this._destroyIndicator(monitorIndex);
+
+        this._monitors = newStates;
+        for (let i = 0; i < newMonitors.length; i++) {
+            if (!this._monitors.has(i))
                 this._monitors.set(i, this._createMonitorState());
-                this._createIndicator(i);
-            } else {
-                this._repositionIndicator(i);
-            }
+            this._createIndicator(i);
         }
+
+        this._snapshotMonitorGeometry();
     }
 
     // Safety net: if anything other than this extension ever moves the real active
@@ -474,13 +555,6 @@ class SmartWorkspaceManager extends GObject.Object {
             indicator.destroy();
             this._indicators.delete(monitorIndex);
         }
-    }
-
-    _repositionIndicator(monitorIndex) {
-        const indicator = this._indicators.get(monitorIndex);
-        if (indicator)
-            indicator.setPositionForMonitor(monitorIndex);
-        this._updateIndicator(monitorIndex);
     }
 
     _updateIndicator(monitorIndex) {
