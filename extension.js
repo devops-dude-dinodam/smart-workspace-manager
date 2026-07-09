@@ -1,341 +1,571 @@
-// extension.js - Smart Workspace Extension - Clean Version
+// extension.js - Smart Workspace Manager
+//
+// True per-monitor independent virtual workspaces (macOS Mission Control style).
+// The real GNOME active workspace is pinned to a single "canvas" workspace for
+// the extension's whole lifetime; per-monitor "virtual workspace" switching is
+// implemented entirely by moving windows between the canvas and real "parking"
+// workspaces used purely as invisible storage. Switching a virtual workspace on
+// one monitor therefore never touches any other monitor's windows.
 import GObject from 'gi://GObject';
 import Meta from 'gi://Meta';
+import Shell from 'gi://Shell';
+import St from 'gi://St';
+import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+
+const PARKING_SLACK = 2;
+const PARKING_SHRINK_DELAY_MS = 3000;
+
+function logMsg(msg) {
+    console.log(`SmartWorkspaceManager: ${msg}`);
+}
+
+// Owns the pool of real GNOME workspaces used purely as invisible storage bins
+// for virtual workspace slots that aren't currently visible on any monitor.
+// Sized to live window count, not cumulative virtual slots ever created.
+class ParkingPool {
+    constructor(workspaceManager) {
+        this._wm = workspaceManager;
+        this._free = [];
+        this._shrinkTimeoutId = null;
+    }
+
+    acquire() {
+        let ws = this._free.pop();
+        if (!ws) {
+            const timestamp = global.get_current_time();
+            ws = this._wm.append_new_workspace(false, timestamp);
+        }
+        return ws;
+    }
+
+    release(ws) {
+        if (!ws)
+            return;
+        this._free.push(ws);
+        this._scheduleShrink();
+    }
+
+    _scheduleShrink() {
+        if (this._shrinkTimeoutId)
+            return;
+        this._shrinkTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, PARKING_SHRINK_DELAY_MS, () => {
+            this._shrinkTimeoutId = null;
+            this._shrink();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _shrink() {
+        while (this._free.length > PARKING_SLACK) {
+            const ws = this._free.shift();
+            try {
+                if (ws && ws.list_windows().length === 0)
+                    this._wm.remove_workspace(ws, global.get_current_time());
+            } catch (e) {
+                logMsg(`Error shrinking parking pool: ${e}`);
+            }
+        }
+    }
+
+    destroyAll() {
+        if (this._shrinkTimeoutId) {
+            GLib.source_remove(this._shrinkTimeoutId);
+            this._shrinkTimeoutId = null;
+        }
+        for (const ws of this._free) {
+            try {
+                if (this._wm.get_n_workspaces() > 1)
+                    this._wm.remove_workspace(ws, global.get_current_time());
+            } catch (e) {
+                logMsg(`Error tearing down parking pool: ${e}`);
+            }
+        }
+        this._free = [];
+    }
+}
+
+// Registers the extension's own per-monitor switch keybindings and takes over
+// GNOME's native workspace-switch keybindings so muscle-memory shortcuts route
+// into the per-monitor handler instead of moving the real global workspace index.
+// Native trackpad swipe gestures cannot be intercepted per-monitor (Mutter/Clutter
+// level, no monitor-scoping hook) - not attempted here, see README limitations.
+class KeybindingManager {
+    constructor(settings, switchCallback) {
+        this._settings = settings;
+        this._switchCallback = switchCallback;
+        this._nativeOverridden = [];
+    }
+
+    enable() {
+        Main.wm.addKeybinding(
+            'switch-monitor-workspace-left',
+            this._settings,
+            Meta.KeyBindingFlags.NONE,
+            Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW,
+            () => this._switchCallback('left')
+        );
+        Main.wm.addKeybinding(
+            'switch-monitor-workspace-right',
+            this._settings,
+            Meta.KeyBindingFlags.NONE,
+            Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW,
+            () => this._switchCallback('right')
+        );
+
+        for (const name of ['switch-to-workspace-left', 'switch-to-workspace-right']) {
+            const direction = name.endsWith('left') ? 'left' : 'right';
+            Main.wm.setCustomKeybindingHandler(name, Shell.ActionMode.ALL, () => this._switchCallback(direction));
+            this._nativeOverridden.push(name);
+        }
+    }
+
+    disable() {
+        Main.wm.removeKeybinding('switch-monitor-workspace-left');
+        Main.wm.removeKeybinding('switch-monitor-workspace-right');
+
+        for (const name of this._nativeOverridden)
+            Main.wm.setCustomKeybindingHandler(name, Shell.ActionMode.ALL, null);
+        this._nativeOverridden = [];
+    }
+}
+
+// Lightweight per-monitor "N/M" label showing that monitor's current virtual
+// workspace slot index and count. v1 UI only - not a full overview replacement.
+const PanelIndicator = GObject.registerClass(
+class PanelIndicator extends St.Widget {
+    _init(monitorIndex) {
+        super._init({reactive: false});
+        this._label = new St.Label({
+            style: 'color: white; background-color: rgba(0,0,0,0.55); padding: 2px 8px; '
+                + 'border-radius: 4px; font-size: 10px;',
+        });
+        this.add_child(this._label);
+        this.setPositionForMonitor(monitorIndex);
+    }
+
+    setPositionForMonitor(monitorIndex) {
+        const monitor = Main.layoutManager.monitors[monitorIndex];
+        if (!monitor)
+            return;
+        this.set_position(monitor.x + 12, monitor.y + 4);
+    }
+
+    setState(currentIndex, total) {
+        this._label.set_text(`${currentIndex + 1}/${total}`);
+    }
+});
 
 const SmartWorkspaceManager = GObject.registerClass(
 class SmartWorkspaceManager extends GObject.Object {
-    _init() {
+    _init(extensionObj) {
         super._init();
-        
-        // Track current monitor and state
-        this._currentMonitorIndex = -1;
-        this._isOnExternalMonitor = false;
-        this._laptopMonitorIndex = -1;
-        this._lastWorkspaceIndex = 0;
-        this._isActive = false;
-        
-        // Track timeout IDs for cleanup
-        this._syncTimeoutId = null;
-        this._windowMoveTimeouts = [];
-        
-        // Listen for monitor changes
-        this._monitorsChangedId = Main.layoutManager.connect('monitors-changed', () => {
-            this._handleMonitorChange();
-        });
-        
-        // Initial setup
-        this._handleMonitorChange();
+        this._extension = extensionObj;
     }
-    
-    _handleMonitorChange() {
-        const numMonitors = Main.layoutManager.monitors.length;
-        
-        console.log(`Monitor change detected: ${numMonitors} monitor(s) connected`);
-        
-        if (numMonitors <= 1) {
-            console.log('Single monitor detected - disabling workspace sync');
-            this._disableSync();
-        } else {
-            console.log(`${numMonitors} monitors detected - enabling workspace sync`);
-            this._enableSync();
-        }
+
+    enable() {
+        this._settings = this._extension.getSettings();
+        this._workspaceManager = global.workspace_manager;
+        this._monitors = new Map();
+        this._windowOwner = new Map();
+        this._windowSignalIds = new Map();
+        this._indicators = new Map();
+        this._nextSlotId = 1;
+        this._switchingInProgress = false;
+        this._prevDynamicWorkspaces = null;
+
+        this._forceStaticWorkspaces();
+
+        this._canvasWorkspace = this._workspaceManager.get_active_workspace();
+        this._parkingPool = new ParkingPool(this._workspaceManager);
+
+        this._initializeExistingWindows();
+
+        for (const monitorIndex of this._monitors.keys())
+            this._createIndicator(monitorIndex);
+
+        this._monitorsChangedId = Main.layoutManager.connect('monitors-changed', () => this._onMonitorsChanged());
+        this._windowCreatedId = global.display.connect('window-created', (display, win) => this._onWindowCreated(win));
+        this._activeWorkspaceChangedId = this._workspaceManager.connect(
+            'active-workspace-changed', () => this._onActiveWorkspaceChanged());
+
+        this._keybindings = new KeybindingManager(this._settings, direction => this._handleSwitchRequest(direction));
+        this._keybindings.enable();
+
+        logMsg('enabled');
     }
-    
-    _enableSync() {
-        if (this._isActive) {
-            console.log('Sync already active, skipping enable');
-            return;
-        }
-        
-        console.log('Enabling multi-monitor workspace sync');
-        this._isActive = true;
-        
-        // Find laptop monitor
-        this._identifyLaptopMonitor();
-        
-        // Start tracking
-        this._startTracking();
+
+    _forceStaticWorkspaces() {
+        this._mutterSettings = new Gio.Settings({schema_id: 'org.gnome.mutter'});
+        this._prevDynamicWorkspaces = this._mutterSettings.get_boolean('dynamic-workspaces');
+        if (this._prevDynamicWorkspaces)
+            this._mutterSettings.set_boolean('dynamic-workspaces', false);
     }
-    
-    _disableSync() {
-        if (!this._isActive) {
-            console.log('Sync already disabled, skipping disable');
-            return;
-        }
-        
-        console.log('Disabling workspace sync (single monitor mode)');
-        this._isActive = false;
-        
-        // Stop mouse tracking
-        if (this._mouseTracker) {
-            clearInterval(this._mouseTracker);
-            this._mouseTracker = null;
-        }
-        
-        // Disconnect workspace signals
-        if (this._workspaceChangedId) {
-            global.workspace_manager.disconnect(this._workspaceChangedId);
-            this._workspaceChangedId = null;
-        }
-        
-        // Clean up timeouts
-        if (this._syncTimeoutId) {
-            clearTimeout(this._syncTimeoutId);
-            this._syncTimeoutId = null;
-        }
-        
-        // Clean up any pending window move timeouts
-        this._windowMoveTimeouts.forEach(timeoutId => clearTimeout(timeoutId));
-        this._windowMoveTimeouts = [];
-        
-        // Reset state
-        this._currentMonitorIndex = -1;
-        this._isOnExternalMonitor = false;
-        this._laptopMonitorIndex = -1;
+
+    _restoreDynamicWorkspaces() {
+        if (this._mutterSettings && this._prevDynamicWorkspaces !== null)
+            this._mutterSettings.set_boolean('dynamic-workspaces', this._prevDynamicWorkspaces);
+        this._prevDynamicWorkspaces = null;
     }
-    
-    _identifyLaptopMonitor() {
+
+    _createMonitorState() {
+        const slot = {id: this._nextSlotId++, windows: new Set(), realWorkspace: null};
+        return {slots: [slot], currentSlotId: slot.id};
+    }
+
+    // Collapses any pre-existing multi-workspace layout onto the canvas workspace,
+    // grouping each monitor's currently-open windows into that monitor's first slot.
+    _initializeExistingWindows() {
         const monitors = Main.layoutManager.monitors;
-        
-        if (monitors.length <= 1) {
-            this._laptopMonitorIndex = 0;
-            return;
-        }
-        
-        // Find smallest monitor as laptop
-        let smallestMonitor = 0;
-        let smallestArea = monitors[0].width * monitors[0].height;
-        
-        for (let i = 1; i < monitors.length; i++) {
-            const area = monitors[i].width * monitors[i].height;
-            if (area < smallestArea) {
-                smallestArea = area;
-                smallestMonitor = i;
+        for (let i = 0; i < monitors.length; i++)
+            this._monitors.set(i, this._createMonitorState());
+
+        const numWorkspaces = this._workspaceManager.get_n_workspaces();
+        for (let wsIndex = 0; wsIndex < numWorkspaces; wsIndex++) {
+            const workspace = this._workspaceManager.get_workspace_by_index(wsIndex);
+            if (!workspace)
+                continue;
+
+            for (const win of workspace.list_windows()) {
+                if (win.is_on_all_workspaces())
+                    continue;
+
+                const monitorIndex = win.get_monitor();
+                const state = this._monitors.get(monitorIndex);
+                if (!state)
+                    continue;
+
+                const slot = state.slots[0];
+                slot.windows.add(win);
+                this._windowOwner.set(win.get_stable_sequence(), {monitorIndex, slotId: slot.id});
+
+                if (workspace !== this._canvasWorkspace) {
+                    try {
+                        win.change_workspace(this._canvasWorkspace);
+                    } catch (e) {
+                        logMsg(`Error moving existing window onto canvas: ${e}`);
+                    }
+                }
             }
         }
-        
-        this._laptopMonitorIndex = smallestMonitor;
-        console.log(`Identified monitor ${smallestMonitor + 1} as laptop monitor`);
     }
-    
-    _startTracking() {
-        if (!this._isActive) {
-            console.log('Sync disabled, not starting tracking');
-            return;
-        }
-        
-        // Track mouse position
-        this._mouseTracker = setInterval(() => {
-            this._updateMonitorFocus();
-        }, 150);
-        
-        // Track workspace changes
-        const workspaceManager = global.workspace_manager;
-        this._lastWorkspaceIndex = workspaceManager.get_active_workspace().index();
-        
-        this._workspaceChangedId = workspaceManager.connect('active-workspace-changed', () => {
-            this._onWorkspaceChanged();
-        });
-        
-        console.log('Multi-monitor workspace sync enabled');
-        this._updateMonitorFocus();
-    }
-    
-    _updateMonitorFocus() {
+
+    _handleSwitchRequest(direction) {
         const [x, y] = global.get_pointer();
-        
-        // Find which monitor contains the mouse cursor
+        const monitors = Main.layoutManager.monitors;
         let monitorIndex = -1;
-        
-        for (let i = 0; i < Main.layoutManager.monitors.length; i++) {
-            const monitor = Main.layoutManager.monitors[i];
-            if (x >= monitor.x && x < monitor.x + monitor.width &&
-                y >= monitor.y && y < monitor.y + monitor.height) {
+
+        for (let i = 0; i < monitors.length; i++) {
+            const m = monitors[i];
+            if (x >= m.x && x < m.x + m.width && y >= m.y && y < m.y + m.height) {
                 monitorIndex = i;
                 break;
             }
         }
-        
-        if (monitorIndex >= 0) {
-            const isExternal = monitorIndex !== this._laptopMonitorIndex;
-            const monitorType = isExternal ? "External" : "Laptop";
-            
-            // Update state
-            if (this._currentMonitorIndex !== monitorIndex) {
-                this._currentMonitorIndex = monitorIndex;
-                this._isOnExternalMonitor = isExternal;
-                
-                console.log(`Mouse on ${monitorType} monitor ${monitorIndex + 1}`);
-            }
-        }
+        if (monitorIndex < 0)
+            monitorIndex = Main.layoutManager.primaryIndex;
+
+        this._switchMonitorSlot(monitorIndex, direction);
     }
-    
-    _onWorkspaceChanged() {
-        if (!this._isActive) {
-            return; // Don't sync if disabled
-        }
-        
-        const workspaceManager = global.workspace_manager;
-        const currentWorkspaceIndex = workspaceManager.get_active_workspace().index();
-        const previousWorkspaceIndex = this._lastWorkspaceIndex;
-        
-        console.log(`Workspace changed from ${previousWorkspaceIndex + 1} to ${currentWorkspaceIndex + 1}, active monitor: ${this._currentMonitorIndex + 1}`);
-        
-        // Calculate workspace direction
-        const direction = currentWorkspaceIndex > previousWorkspaceIndex ? 'right' : 'left';
-        const workspaceDiff = Math.abs(currentWorkspaceIndex - previousWorkspaceIndex);
-        
-        console.log(`Workspace moved ${direction} by ${workspaceDiff}, syncing other monitors`);
-        
-        // Sync immediately with minimal delay
-        this._syncTimeoutId = setTimeout(() => {
-            this._syncOtherMonitors(direction, workspaceDiff);
-        }, 50);
-        
-        // Update last workspace
-        this._lastWorkspaceIndex = currentWorkspaceIndex;
-    }
-    
-    _syncOtherMonitors(direction, workspaceDiff) {
-        console.log(`Syncing all monitors: shifting workspaces ${direction} by ${workspaceDiff}`);
-        
-        // For each monitor (except the active one), shift ALL their workspaces
-        for (let monitorIndex = 0; monitorIndex < Main.layoutManager.monitors.length; monitorIndex++) {
-            if (monitorIndex === this._currentMonitorIndex) {
-                // Skip the active monitor - it already changed naturally
-                continue;
-            }
-            
-            this._shiftMonitorWorkspaces(monitorIndex, direction, workspaceDiff);
-        }
-    }
-    
-    _shiftMonitorWorkspaces(monitorIndex, direction, workspaceDiff) {
-        const workspaceManager = global.workspace_manager;
-        const numWorkspaces = workspaceManager.get_n_workspaces();
-        
-        console.log(`Shifting monitor ${monitorIndex + 1} workspaces ${direction} by ${workspaceDiff}`);
-        console.log(`Total workspaces: ${numWorkspaces}`);
-        
-        // Collect all windows on this monitor across ALL workspaces
-        const monitorWindowsByWorkspace = new Map();
-        
-        for (let wsIndex = 0; wsIndex < numWorkspaces; wsIndex++) {
-            const workspace = workspaceManager.get_workspace_by_index(wsIndex);
-            if (!workspace) continue;
-            
-            const windows = workspace.list_windows();
-            const monitorWindows = windows.filter(window => {
-                try {
-                    return window && window.get_monitor && window.get_monitor() === monitorIndex;
-                } catch (e) {
-                    console.log(`Error checking window monitor: ${e}`);
-                    return false;
-                }
-            });
-            
-            if (monitorWindows.length > 0) {
-                monitorWindowsByWorkspace.set(wsIndex, monitorWindows);
-            }
-        }
-        
-        console.log(`Found windows on monitor ${monitorIndex + 1} across ${monitorWindowsByWorkspace.size} workspaces`);
-        
-        // Now shift all windows according to the direction
-        monitorWindowsByWorkspace.forEach((windows, oldWorkspaceIndex) => {
-            let newWorkspaceIndex;
-            
-            if (direction === 'right') {
-                newWorkspaceIndex = oldWorkspaceIndex + workspaceDiff;
+
+    // Touches only the switching monitor's own slots. Other monitors' windows are
+    // already sitting on canvas and are never enumerated here, so they never move.
+    _switchMonitorSlot(monitorIndex, direction) {
+        const state = this._monitors.get(monitorIndex);
+        if (!state || this._switchingInProgress)
+            return;
+
+        this._switchingInProgress = true;
+        try {
+            const idx = state.slots.findIndex(s => s.id === state.currentSlotId);
+            const oldSlot = state.slots[idx];
+            let newIdx = direction === 'right' ? idx + 1 : idx - 1;
+            let newSlot;
+
+            if (newIdx < 0) {
+                return; // Floor - no wraparound past the first slot.
+            } else if (newIdx >= state.slots.length) {
+                newSlot = {id: this._nextSlotId++, windows: new Set(), realWorkspace: null};
+                state.slots.push(newSlot); // Dynamic growth past the last slot.
             } else {
-                newWorkspaceIndex = oldWorkspaceIndex - workspaceDiff;
+                newSlot = state.slots[newIdx];
             }
-            
-            // Simple bounds checking
-            if (newWorkspaceIndex < 0 || newWorkspaceIndex >= numWorkspaces) {
-                console.log(`Target workspace ${newWorkspaceIndex + 1} out of bounds, skipping`);
+
+            if (newSlot.id === oldSlot.id)
                 return;
-            }
-            
-            // Skip if the new workspace is the same as old
-            if (newWorkspaceIndex === oldWorkspaceIndex) {
-                return;
-            }
-            
-            const targetWorkspace = workspaceManager.get_workspace_by_index(newWorkspaceIndex);
-            
-            if (!targetWorkspace) {
-                console.log(`Workspace ${newWorkspaceIndex + 1} doesn't exist, skipping`);
-                return;
-            }
-            
-            console.log(`Moving ${windows.length} windows from workspace ${oldWorkspaceIndex + 1} → ${newWorkspaceIndex + 1}`);
-            
-            // Move all windows
-            windows.forEach((window, index) => {
-                const timeoutId = setTimeout(() => {
+
+            if (oldSlot.windows.size > 0) {
+                const bin = this._parkingPool.acquire();
+                oldSlot.realWorkspace = bin;
+                for (const win of oldSlot.windows) {
                     try {
-                        window.change_workspace(targetWorkspace);
-                        console.log(`Moved "${window.get_title()}" to workspace ${newWorkspaceIndex + 1}`);
-                    } catch (error) {
-                        console.log(`Error moving window: ${error}`);
+                        win.change_workspace(bin);
+                    } catch (e) {
+                        logMsg(`Error parking window: ${e}`);
                     }
-                }, index * 10);
-                
-                // Track timeout for cleanup
-                this._windowMoveTimeouts.push(timeoutId);
-            });
-        });
+                }
+            }
+
+            for (const win of newSlot.windows) {
+                try {
+                    if (win.get_workspace() !== this._canvasWorkspace)
+                        win.change_workspace(this._canvasWorkspace);
+                    if (win.get_monitor() !== monitorIndex)
+                        win.move_to_monitor(monitorIndex);
+                } catch (e) {
+                    logMsg(`Error restoring window: ${e}`);
+                }
+            }
+            if (newSlot.realWorkspace) {
+                this._parkingPool.release(newSlot.realWorkspace);
+                newSlot.realWorkspace = null;
+            }
+
+            state.currentSlotId = newSlot.id;
+            this._sweepEmptySlots(monitorIndex);
+            this._updateIndicator(monitorIndex);
+        } finally {
+            this._switchingInProgress = false;
+        }
     }
-    
+
+    // Removes empty, non-current slots. The current slot is never removed even if
+    // empty, which also guarantees at least one slot always remains on a monitor.
+    _sweepEmptySlots(monitorIndex) {
+        const state = this._monitors.get(monitorIndex);
+        if (!state)
+            return;
+        state.slots = state.slots.filter(slot => slot.id === state.currentSlotId || slot.windows.size > 0);
+    }
+
+    _onWindowCreated(win) {
+        const shownId = win.connect('shown', () => {
+            win.disconnect(shownId);
+            const ids = this._windowSignalIds.get(win);
+            if (ids)
+                ids.shownId = null;
+            this._trackNewWindow(win);
+        });
+        const unmanagedId = win.connect('unmanaged', () => this._untrackWindow(win));
+        this._windowSignalIds.set(win, {shownId, unmanagedId});
+    }
+
+    _trackNewWindow(win) {
+        if (win.is_on_all_workspaces())
+            return;
+
+        const monitorIndex = win.get_monitor();
+        const state = this._monitors.get(monitorIndex);
+        if (!state)
+            return;
+
+        const slot = state.slots.find(s => s.id === state.currentSlotId);
+        slot.windows.add(win);
+        this._windowOwner.set(win.get_stable_sequence(), {monitorIndex, slotId: slot.id});
+
+        try {
+            if (win.get_workspace() !== this._canvasWorkspace)
+                win.change_workspace(this._canvasWorkspace);
+        } catch (e) {
+            logMsg(`Error placing new window on canvas: ${e}`);
+        }
+        this._updateIndicator(monitorIndex);
+    }
+
+    _untrackWindow(win) {
+        const seq = win.get_stable_sequence();
+        const owner = this._windowOwner.get(seq);
+        if (owner) {
+            const state = this._monitors.get(owner.monitorIndex);
+            if (state) {
+                const slot = state.slots.find(s => s.id === owner.slotId);
+                if (slot) {
+                    slot.windows.delete(win);
+                    this._sweepEmptySlots(owner.monitorIndex);
+                    this._updateIndicator(owner.monitorIndex);
+                }
+            }
+            this._windowOwner.delete(seq);
+        }
+
+        const ids = this._windowSignalIds.get(win);
+        if (ids && ids.shownId) {
+            try {
+                win.disconnect(ids.shownId);
+            } catch (e) {
+                // Window is already gone.
+            }
+        }
+        this._windowSignalIds.delete(win);
+    }
+
+    // Monitor re-indexing on hot-plug is best-effort: removed monitors are assumed
+    // to be the highest-indexed ones and their slots are merged onto monitor 0.
+    // Two identical displays swapped port-to-port can be misidentified; windows are
+    // never lost, only possibly regrouped under the wrong monitor.
+    _onMonitorsChanged() {
+        const newCount = Main.layoutManager.monitors.length;
+        const oldIndices = [...this._monitors.keys()];
+        const removed = oldIndices.filter(i => i >= newCount);
+        const survivorIndex = newCount > 0 ? 0 : -1;
+
+        for (const idx of removed) {
+            const state = this._monitors.get(idx);
+            if (state && survivorIndex >= 0 && survivorIndex !== idx) {
+                const survivorState = this._monitors.get(survivorIndex);
+                for (const slot of state.slots) {
+                    for (const win of slot.windows)
+                        this._windowOwner.set(win.get_stable_sequence(), {monitorIndex: survivorIndex, slotId: slot.id});
+                    survivorState.slots.push(slot);
+
+                    if (slot.id === state.currentSlotId) {
+                        for (const win of slot.windows) {
+                            try {
+                                if (win.get_workspace() !== this._canvasWorkspace)
+                                    win.change_workspace(this._canvasWorkspace);
+                                win.move_to_monitor(survivorIndex);
+                            } catch (e) {
+                                logMsg(`Error migrating window from removed monitor: ${e}`);
+                            }
+                        }
+                    }
+                }
+            }
+            this._destroyIndicator(idx);
+            this._monitors.delete(idx);
+        }
+
+        for (let i = 0; i < newCount; i++) {
+            if (!this._monitors.has(i)) {
+                this._monitors.set(i, this._createMonitorState());
+                this._createIndicator(i);
+            } else {
+                this._repositionIndicator(i);
+            }
+        }
+    }
+
+    // Safety net: if anything other than this extension ever moves the real active
+    // workspace away from canvas (trackpad gesture, overview thumbnail strip, some
+    // other tool), snap it straight back rather than trying to reinterpret it.
+    _onActiveWorkspaceChanged() {
+        if (this._switchingInProgress)
+            return;
+        const active = this._workspaceManager.get_active_workspace();
+        if (active !== this._canvasWorkspace) {
+            logMsg('Active workspace moved away from canvas externally - snapping back');
+            this._canvasWorkspace.activate(global.get_current_time());
+        }
+    }
+
+    _createIndicator(monitorIndex) {
+        const indicator = new PanelIndicator(monitorIndex);
+        Main.layoutManager.addChrome(indicator, {trackFullscreen: true});
+        this._indicators.set(monitorIndex, indicator);
+        this._updateIndicator(monitorIndex);
+    }
+
+    _destroyIndicator(monitorIndex) {
+        const indicator = this._indicators.get(monitorIndex);
+        if (indicator) {
+            Main.layoutManager.removeChrome(indicator);
+            indicator.destroy();
+            this._indicators.delete(monitorIndex);
+        }
+    }
+
+    _repositionIndicator(monitorIndex) {
+        const indicator = this._indicators.get(monitorIndex);
+        if (indicator)
+            indicator.setPositionForMonitor(monitorIndex);
+        this._updateIndicator(monitorIndex);
+    }
+
+    _updateIndicator(monitorIndex) {
+        const indicator = this._indicators.get(monitorIndex);
+        const state = this._monitors.get(monitorIndex);
+        if (!indicator || !state)
+            return;
+        const idx = state.slots.findIndex(s => s.id === state.currentSlotId);
+        indicator.setState(idx, state.slots.length);
+    }
+
     destroy() {
-        // Disconnect monitor change listener
+        if (this._keybindings) {
+            this._keybindings.disable();
+            this._keybindings = null;
+        }
+
         if (this._monitorsChangedId) {
             Main.layoutManager.disconnect(this._monitorsChangedId);
             this._monitorsChangedId = null;
         }
-        
-        // Clean up tracking
-        if (this._mouseTracker) {
-            clearInterval(this._mouseTracker);
-            this._mouseTracker = null;
+        if (this._windowCreatedId) {
+            global.display.disconnect(this._windowCreatedId);
+            this._windowCreatedId = null;
         }
-        
-        if (this._workspaceChangedId) {
-            global.workspace_manager.disconnect(this._workspaceChangedId);
-            this._workspaceChangedId = null;
+        if (this._activeWorkspaceChangedId) {
+            this._workspaceManager.disconnect(this._activeWorkspaceChangedId);
+            this._activeWorkspaceChangedId = null;
         }
-        
-        // Clean up timeouts
-        if (this._syncTimeoutId) {
-            clearTimeout(this._syncTimeoutId);
-            this._syncTimeoutId = null;
+
+        for (const [win, ids] of this._windowSignalIds) {
+            try {
+                if (ids.shownId)
+                    win.disconnect(ids.shownId);
+                if (ids.unmanagedId)
+                    win.disconnect(ids.unmanagedId);
+            } catch (e) {
+                // Window may already be gone.
+            }
         }
-        
-        // Clean up any pending window move timeouts
-        this._windowMoveTimeouts.forEach(timeoutId => clearTimeout(timeoutId));
-        this._windowMoveTimeouts = [];
-        
-        console.log('Smart Workspace Manager destroyed');
+        this._windowSignalIds.clear();
+
+        // Unpark everything onto a single real workspace so no window is left
+        // invisible in a parking bin once the extension has no UI to reach it.
+        const restoreWorkspace = this._workspaceManager.get_workspace_by_index(0);
+        for (const state of this._monitors.values()) {
+            for (const slot of state.slots) {
+                for (const win of slot.windows) {
+                    try {
+                        if (win.get_workspace() !== restoreWorkspace)
+                            win.change_workspace(restoreWorkspace);
+                    } catch (e) {
+                        logMsg(`Error restoring window on destroy: ${e}`);
+                    }
+                }
+            }
+        }
+
+        for (const monitorIndex of [...this._indicators.keys()])
+            this._destroyIndicator(monitorIndex);
+
+        if (this._parkingPool) {
+            this._parkingPool.destroyAll();
+            this._parkingPool = null;
+        }
+
+        this._restoreDynamicWorkspaces();
+
+        this._monitors.clear();
+        this._windowOwner.clear();
+
+        logMsg('destroyed');
     }
 });
 
-class Extension {
-    constructor() {
-        this._workspaceManager = null;
-    }
-    
+export default class SmartWorkspaceManagerExtension extends Extension {
     enable() {
-        this._workspaceManager = new SmartWorkspaceManager();
+        this._manager = new SmartWorkspaceManager(this);
+        this._manager.enable();
     }
-    
+
     disable() {
-        if (this._workspaceManager) {
-            this._workspaceManager.destroy();
-            this._workspaceManager = null;
+        if (this._manager) {
+            this._manager.destroy();
+            this._manager = null;
         }
     }
 }
-
-export default Extension;

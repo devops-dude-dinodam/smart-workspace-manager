@@ -1,8 +1,9 @@
 {
   "uuid": "smart-workspace-manager@local",
   "name": "Smart Workspace Manager", 
-  "description": "Synchronizes workspace switching across multiple monitors based on mouse focus. When you switch workspaces on one monitor, windows on other monitors automatically shift to maintain workspace independence per monitor.",
-  "version": 1,
+  "description": "True per-monitor independent virtual workspaces (macOS Mission Control style). Each monitor has its own independent, dynamically growing set of workspaces - switching on one monitor never touches any other monitor.",
+  "version": 2,
   "shell-version": ["45", "46", "47"],
+  "settings-schema": "org.gnome.shell.extensions.smart-workspace-manager",
   "url": "https://github.com/devops-dude-dinodam/smart-workspace-manager"
 }

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist gettext-domain="smart-workspace-manager">
+  <schema id="org.gnome.shell.extensions.smart-workspace-manager"
+          path="/org/gnome/shell/extensions/smart-workspace-manager/">
+
+    <key name="switch-monitor-workspace-left" type="as">
+      <default><![CDATA[['<Super><Control>Left']]]></default>
+      <summary>Switch the monitor under the pointer to the previous virtual workspace</summary>
+      <description>Keybinding that switches only the monitor currently under the mouse pointer to its previous virtual workspace slot, leaving all other monitors untouched.</description>
+    </key>
+
+    <key name="switch-monitor-workspace-right" type="as">
+      <default><![CDATA[['<Super><Control>Right']]]></default>
+      <summary>Switch the monitor under the pointer to the next virtual workspace</summary>
+      <description>Keybinding that switches only the monitor currently under the mouse pointer to its next virtual workspace slot (creating a new one if it is already on its last slot), leaving all other monitors untouched.</description>
+    </key>
+
+  </schema>
+</schemalist>
